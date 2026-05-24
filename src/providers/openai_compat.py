@@ -101,6 +101,19 @@ async def emit_chat_completion_sse(data: dict) -> AsyncIterator[str]:
     """
     Re-emit a complete chat completion as OpenAI-style SSE chunks.
     Upstream is called with stream=false so the full body can be deanonymized first.
+
+    Honours two shape details that strict OpenAI clients (recent
+    openai-python streaming helpers, LiteLLM) require:
+
+      * Every chunk's `choices[0].index` mirrors the per-choice index in
+        the source response. For `n > 1` requests we emit each choice's
+        stream serially with its own index; a single-choice client sees
+        the same shape it would have seen before.
+
+      * Every entry in a `delta.tool_calls` array carries `index` so
+        accumulators can pair fragments with the right call. We emit each
+        tool call as one (non-fragmented) delta, but strict parsers still
+        expect the field to be present.
     """
     completion_id = data.get("id", "chatcmpl-dontfeedtheai")
     model = data.get("model", "")
@@ -109,19 +122,14 @@ async def emit_chat_completion_sse(data: dict) -> AsyncIterator[str]:
         yield "data: [DONE]\n\n"
         return
 
-    choice0 = choices[0]
-    message = choice0.get("message") or {}
-    finish_reason = choice0.get("finish_reason") or "stop"
-    content = message.get("content") or ""
-
-    def _chunk(delta: dict, *, finish: str | None = None) -> str:
+    def _chunk(choice_index: int, delta: dict, *, finish: str | None = None) -> str:
         payload: dict[str, Any] = {
             "id": completion_id,
             "object": "chat.completion.chunk",
             "model": model,
             "choices": [
                 {
-                    "index": 0,
+                    "index": choice_index,
                     "delta": delta,
                     "finish_reason": finish,
                 }
@@ -129,15 +137,32 @@ async def emit_chat_completion_sse(data: dict) -> AsyncIterator[str]:
         }
         return f"data: {json.dumps(payload)}\n\n"
 
-    yield _chunk({"role": "assistant"})
-
     chunk_size = 32
-    for i in range(0, len(content), chunk_size):
-        yield _chunk({"content": content[i : i + chunk_size]})
+    for position, choice in enumerate(choices):
+        if not isinstance(choice, dict):
+            continue
+        # Prefer the upstream-supplied index so the client's accumulator
+        # binds chunks to the right choice even if `choices` is sparse or
+        # reordered. Fall back to enumeration position.
+        ci = choice.get("index", position)
+        message = choice.get("message") or {}
+        finish_reason = choice.get("finish_reason") or "stop"
+        content = message.get("content") or ""
 
-    tool_calls = message.get("tool_calls") or []
-    if tool_calls:
-        yield _chunk({"tool_calls": tool_calls})
+        yield _chunk(ci, {"role": "assistant"})
 
-    yield _chunk({}, finish=finish_reason)
+        for i in range(0, len(content), chunk_size):
+            yield _chunk(ci, {"content": content[i : i + chunk_size]})
+
+        tool_calls = message.get("tool_calls") or []
+        if tool_calls:
+            tc_deltas = []
+            for tc_index, tc in enumerate(tool_calls):
+                tc_delta = dict(tc) if isinstance(tc, dict) else {}
+                tc_delta["index"] = tc_index
+                tc_deltas.append(tc_delta)
+            yield _chunk(ci, {"tool_calls": tc_deltas})
+
+        yield _chunk(ci, {}, finish=finish_reason)
+
     yield "data: [DONE]\n\n"
